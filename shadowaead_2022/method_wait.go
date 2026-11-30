@@ -54,15 +54,16 @@ func (w *clientPacketReadWaiter) WaitReadPacket() (buffer *buf.Buffer, destinati
 	for {
 		buffer, err = w.readWaiter.WaitReadBuffer()
 		if err != nil {
-			return
-		}
-		destination, err = w.readPacket(buffer)
-		if err == nil {
-			return
-		}
-		buffer.Release()
-		if errors.Is(err, ErrTooManyServerSessions) {
 			return nil, M.Socksaddr{}, err
 		}
+		destination, err = w.readPacket(buffer)
+		if err != nil {
+			buffer.Release()
+			if errors.Is(err, ErrPacketIdNotUnique) {
+				continue
+			}
+			return nil, M.Socksaddr{}, err
+		}
+		return buffer, destination, nil
 	}
 }

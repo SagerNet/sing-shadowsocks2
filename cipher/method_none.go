@@ -117,18 +117,11 @@ type nonePacketConn struct {
 }
 
 func (c *nonePacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	start := buffer.Start()
-	for {
-		err = c.conn.ReadBuffer(buffer)
-		if err != nil {
-			return
-		}
-		destination, err = M.SocksaddrSerializer.ReadAddrPort(buffer)
-		if err == nil {
-			return
-		}
-		buffer.Resize(start, 0)
+	err = c.conn.ReadBuffer(buffer)
+	if err != nil {
+		return
 	}
+	return M.SocksaddrSerializer.ReadAddrPort(buffer)
 }
 
 func (c *nonePacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {

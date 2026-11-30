@@ -227,18 +227,11 @@ type clientPacketConn struct {
 }
 
 func (c *clientPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	start := buffer.Start()
-	for {
-		err = c.reader.ReadBuffer(buffer)
-		if err != nil {
-			return
-		}
-		destination, err = c.readPacket(buffer)
-		if err == nil {
-			return
-		}
-		buffer.Resize(start, 0)
+	err = c.reader.ReadBuffer(buffer)
+	if err != nil {
+		return
 	}
+	return c.readPacket(buffer)
 }
 
 func (c *clientPacketConn) readPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {

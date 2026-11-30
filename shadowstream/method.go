@@ -274,21 +274,10 @@ type clientPacketConn struct {
 }
 
 func (c *clientPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	start := buffer.Start()
-	for {
-		err = c.ReadBuffer(buffer)
-		if err != nil {
-			return
-		}
-		destination, err = c.readPacket(buffer)
-		if err == nil {
-			return
-		}
-		buffer.Resize(start, 0)
+	err = c.ReadBuffer(buffer)
+	if err != nil {
+		return
 	}
-}
-
-func (c *clientPacketConn) readPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
 	if buffer.Len() < c.method.saltLength {
 		return M.Socksaddr{}, C.ErrPacketTooShort
 	}

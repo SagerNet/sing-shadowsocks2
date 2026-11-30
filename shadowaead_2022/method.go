@@ -481,13 +481,14 @@ func (c *clientPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksad
 	for {
 		err = c.reader.ReadBuffer(buffer)
 		if err != nil {
-			return
+			return M.Socksaddr{}, err
 		}
 		destination, err = c.readPacket(buffer)
-		if err == nil || errors.Is(err, ErrTooManyServerSessions) {
-			return
+		if errors.Is(err, ErrPacketIdNotUnique) {
+			buffer.Resize(start, 0)
+			continue
 		}
-		buffer.Resize(start, 0)
+		return destination, err
 	}
 }
 
