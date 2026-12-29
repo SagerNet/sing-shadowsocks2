@@ -3,7 +3,10 @@ package cipher
 import (
 	"context"
 	"net"
+	"sync"
+	"sync/atomic"
 
+	"github.com/sagernet/sing-shadowsocks2/internal/shadowio"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -32,10 +35,14 @@ func (m *noneMethod) DialConn(conn net.Conn, destination M.Socksaddr) (net.Conn,
 }
 
 func (m *noneMethod) DialEarlyConn(conn net.Conn, destination M.Socksaddr) net.Conn {
-	return &noneConn{
+	noneConn := &noneConn{
 		ExtendedConn: bufio.NewExtendedConn(conn),
 		destination:  destination,
 	}
+	if shadowio.HasWriteCloser(conn) {
+		return &noneConnWithCloseWrite{noneConn}
+	}
+	return noneConn
 }
 
 func (m *noneMethod) DialPacketConn(conn net.Conn) N.NetPacketConn {
@@ -45,52 +52,79 @@ func (m *noneMethod) DialPacketConn(conn net.Conn) N.NetPacketConn {
 
 var (
 	_ N.ExtendedConn       = (*noneConn)(nil)
+	_ N.EarlyConn          = (*noneConn)(nil)
 	_ N.FrontHeadroom      = (*noneConn)(nil)
 	_ N.ReaderWithUpstream = (*noneConn)(nil)
 	_ N.WriterWithUpstream = (*noneConn)(nil)
 	_ common.WithUpstream  = (*noneConn)(nil)
+	_ shadowio.WriteCloser = (*noneConnWithCloseWrite)(nil)
 )
 
 type noneConn struct {
 	N.ExtendedConn
 	destination    M.Socksaddr
-	requestWritten bool
+	writeAccess    sync.Mutex
+	requestWritten uint32
+}
+
+func (c *noneConn) writeRequest(p []byte) error {
+	buffer := buf.NewSize(M.SocksaddrSerializer.AddrPortLen(c.destination) + len(p))
+	defer buffer.Release()
+	err := M.SocksaddrSerializer.WriteAddrPort(buffer, c.destination)
+	if err != nil {
+		return err
+	}
+	common.Must1(buffer.Write(p))
+	_, err = c.ExtendedConn.Write(buffer.Bytes())
+	if err != nil {
+		return err
+	}
+	atomic.StoreUint32(&c.requestWritten, 1)
+	return nil
 }
 
 func (c *noneConn) Write(p []byte) (n int, err error) {
-	if !c.requestWritten {
-		buffer := buf.NewSize(M.SocksaddrSerializer.AddrPortLen(c.destination) + len(p))
-		defer buffer.Release()
-		err = M.SocksaddrSerializer.WriteAddrPort(buffer, c.destination)
-		if err != nil {
-			return
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	if atomic.LoadUint32(&c.requestWritten) == 0 {
+		err = c.writeRequest(p)
+		if err == nil {
+			n = len(p)
 		}
-		common.Must1(buffer.Write(p))
-		_, err = c.ExtendedConn.Write(buffer.Bytes())
-		if err != nil {
-			return
-		}
-		c.requestWritten = true
-		n = len(p)
 		return
 	}
 	return c.ExtendedConn.Write(p)
 }
 
 func (c *noneConn) WriteBuffer(buffer *buf.Buffer) error {
-	if !c.requestWritten {
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	if atomic.LoadUint32(&c.requestWritten) == 0 {
 		header := buf.With(buffer.ExtendHeader(M.SocksaddrSerializer.AddrPortLen(c.destination)))
 		err := M.SocksaddrSerializer.WriteAddrPort(header, c.destination)
 		if err != nil {
+			buffer.Release()
 			return err
 		}
-		c.requestWritten = true
+		err = c.ExtendedConn.WriteBuffer(buffer)
+		if err != nil {
+			return err
+		}
+		atomic.StoreUint32(&c.requestWritten, 1)
+		return nil
 	}
 	return c.ExtendedConn.WriteBuffer(buffer)
 }
 
 func (c *noneConn) FrontHeadroom() int {
-	return M.MaxSocksaddrLength
+	if atomic.LoadUint32(&c.requestWritten) == 0 {
+		return M.MaxSocksaddrLength
+	}
+	return 0
+}
+
+func (c *noneConn) NeedHandshake() bool {
+	return atomic.LoadUint32(&c.requestWritten) == 0
 }
 
 func (c *noneConn) ReaderReplaceable() bool {
@@ -98,11 +132,27 @@ func (c *noneConn) ReaderReplaceable() bool {
 }
 
 func (c *noneConn) WriterReplaceable() bool {
-	return c.requestWritten
+	return atomic.LoadUint32(&c.requestWritten) != 0
 }
 
 func (c *noneConn) Upstream() any {
 	return c.ExtendedConn
+}
+
+type noneConnWithCloseWrite struct {
+	*noneConn
+}
+
+func (c *noneConnWithCloseWrite) CloseWrite() error {
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	if atomic.LoadUint32(&c.requestWritten) == 0 {
+		err := c.writeRequest(nil)
+		if err != nil {
+			return err
+		}
+	}
+	return shadowio.CloseWrite(c.ExtendedConn)
 }
 
 var (

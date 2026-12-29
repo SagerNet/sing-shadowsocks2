@@ -74,10 +74,16 @@ func (w *Writer) Write(p []byte) (n int, err error) {
 }
 
 func (w *Writer) WriteBuffer(buffer *buf.Buffer) error {
+	if buffer.IsEmpty() {
+		buffer.Release()
+		return nil
+	}
 	if buffer.Len() > w.maxPacketSize {
 		defer buffer.Release()
 		return common.Error(w.Write(buffer.Bytes()))
 	}
+	w.access.Lock()
+	defer w.access.Unlock()
 	pLen := buffer.Len()
 	headerOffset := PacketLengthBufferSize + Overhead
 	header := buffer.ExtendHeader(headerOffset)

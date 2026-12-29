@@ -14,6 +14,8 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	C "github.com/sagernet/sing-shadowsocks2/cipher"
@@ -133,15 +135,26 @@ func (m *Method) DialConn(conn net.Conn, destination M.Socksaddr) (net.Conn, err
 		method:      m,
 		destination: destination,
 	}
-	return shadowsocksConn, shadowsocksConn.writeRequest(nil)
+	err := shadowsocksConn.writeRequest(nil)
+	if err != nil {
+		return nil, err
+	}
+	if _, isWriteCloser := shadowio.UnwrapWriteCloser(conn); isWriteCloser {
+		return &clientConnWithCloseWrite{shadowsocksConn}, nil
+	}
+	return shadowsocksConn, nil
 }
 
 func (m *Method) DialEarlyConn(conn net.Conn, destination M.Socksaddr) net.Conn {
-	return &clientConn{
+	shadowsocksConn := &clientConn{
 		Conn:        conn,
 		method:      m,
 		destination: destination,
 	}
+	if shadowio.HasWriteCloser(conn) {
+		return &clientConnWithCloseWrite{shadowsocksConn}
+	}
+	return shadowsocksConn
 }
 
 func (m *Method) DialPacketConn(conn net.Conn) N.NetPacketConn {
@@ -162,14 +175,22 @@ func (m *Method) time() time.Time {
 	}
 }
 
+var (
+	_ N.ExtendedConn       = (*clientConn)(nil)
+	_ N.EarlyConn          = (*clientConn)(nil)
+	_ shadowio.WriteCloser = (*clientConnWithCloseWrite)(nil)
+)
+
 type clientConn struct {
 	net.Conn
 	method          *Method
 	destination     M.Socksaddr
-	requestSalt     []byte
+	requestSalt     atomic.Value
 	reader          *shadowio.Reader
 	readWaitOptions N.ReadWaitOptions
+	writeAccess     sync.Mutex
 	writer          *shadowio.Writer
+	requestWritten  uint32
 	shadowio.WriterInterface
 }
 
@@ -227,18 +248,19 @@ func (c *clientConn) writeRequest(payload []byte) error {
 	}
 	writer.Encrypt(variableLengthBuffer.Index(0), variableLengthBuffer.Bytes())
 	variableLengthBuffer.Extend(shadowio.Overhead)
+	c.requestSalt.Store(requestSalt)
 	_, err = c.Conn.Write(requestBuffer.Bytes())
 	if err != nil {
 		return err
 	}
+	c.writer = writer
+	atomic.StoreUint32(&c.requestWritten, 1)
 	if len(payload) > payloadLen {
 		_, err = writer.Write(payload[payloadLen:])
 		if err != nil {
 			return err
 		}
 	}
-	c.requestSalt = requestSalt
-	c.writer = writer
 	return nil
 }
 
@@ -295,7 +317,8 @@ func (c *clientConn) readResponse() error {
 		return E.Extend(ErrBadTimestamp, "received ", epoch, ", diff ", diff, "s")
 	}
 	responseSalt := common.Must1(fixedResponseBuffer.ReadBytes(c.method.keySaltLength))
-	if !bytes.Equal(responseSalt, c.requestSalt) {
+	requestSalt, _ := c.requestSalt.Load().([]byte)
+	if !bytes.Equal(responseSalt, requestSalt) {
 		return ErrBadRequestSalt
 	}
 	var length uint16
@@ -329,6 +352,8 @@ func (c *clientConn) ReadBuffer(buffer *buf.Buffer) error {
 }
 
 func (c *clientConn) Write(p []byte) (n int, err error) {
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
 	if c.writer == nil {
 		err = c.writeRequest(p)
 		if err == nil {
@@ -340,6 +365,8 @@ func (c *clientConn) Write(p []byte) (n int, err error) {
 }
 
 func (c *clientConn) WriteBuffer(buffer *buf.Buffer) error {
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
 	if c.writer == nil {
 		defer buffer.Release()
 		return c.writeRequest(buffer.Bytes())
@@ -348,19 +375,27 @@ func (c *clientConn) WriteBuffer(buffer *buf.Buffer) error {
 }
 
 func (c *clientConn) NeedHandshake() bool {
-	return c.writer == nil
+	return atomic.LoadUint32(&c.requestWritten) == 0
 }
 
 func (c *clientConn) Upstream() any {
 	return c.Conn
 }
 
-func (c *clientConn) Close() error {
-	return common.Close(
-		c.Conn,
-		common.PtrOrNil(c.reader),
-		common.PtrOrNil(c.writer),
-	)
+type clientConnWithCloseWrite struct {
+	*clientConn
+}
+
+func (c *clientConnWithCloseWrite) CloseWrite() error {
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	if c.writer == nil {
+		err := c.writeRequest(nil)
+		if err != nil {
+			return err
+		}
+	}
+	return shadowio.CloseWrite(c.Conn)
 }
 
 type clientPacketConn struct {
