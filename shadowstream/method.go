@@ -8,9 +8,12 @@ import (
 	"crypto/rc4"
 	"net"
 	"os"
+	"sync"
+	"sync/atomic"
 
 	C "github.com/sagernet/sing-shadowsocks2/cipher"
 	"github.com/sagernet/sing-shadowsocks2/internal/legacykey"
+	"github.com/sagernet/sing-shadowsocks2/internal/shadowio"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -142,15 +145,26 @@ func (m *Method) DialConn(conn net.Conn, destination M.Socksaddr) (net.Conn, err
 		method:       m,
 		destination:  destination,
 	}
-	return ssConn, common.Error(ssConn.Write(nil))
+	err := ssConn.writeRequest(nil)
+	if err != nil {
+		return nil, err
+	}
+	if _, isWriteCloser := shadowio.UnwrapWriteCloser(conn); isWriteCloser {
+		return &clientConnWithCloseWrite{ssConn}, nil
+	}
+	return ssConn, nil
 }
 
 func (m *Method) DialEarlyConn(conn net.Conn, destination M.Socksaddr) net.Conn {
-	return &clientConn{
+	ssConn := &clientConn{
 		ExtendedConn: bufio.NewExtendedConn(conn),
 		method:       m,
 		destination:  destination,
 	}
+	if shadowio.HasWriteCloser(conn) {
+		return &clientConnWithCloseWrite{ssConn}
+	}
+	return ssConn
 }
 
 func (m *Method) DialPacketConn(conn net.Conn) N.NetPacketConn {
@@ -160,12 +174,45 @@ func (m *Method) DialPacketConn(conn net.Conn) N.NetPacketConn {
 	})
 }
 
+var (
+	_ N.ExtendedConn       = (*clientConn)(nil)
+	_ N.EarlyConn          = (*clientConn)(nil)
+	_ N.FrontHeadroom      = (*clientConn)(nil)
+	_ common.WithUpstream  = (*clientConn)(nil)
+	_ shadowio.WriteCloser = (*clientConnWithCloseWrite)(nil)
+)
+
 type clientConn struct {
 	N.ExtendedConn
-	method      *Method
-	destination M.Socksaddr
-	readStream  cipher.Stream
-	writeStream cipher.Stream
+	method         *Method
+	destination    M.Socksaddr
+	readStream     cipher.Stream
+	writeAccess    sync.Mutex
+	writeStream    cipher.Stream
+	requestWritten uint32
+}
+
+func (c *clientConn) writeRequest(p []byte) error {
+	buffer := buf.NewSize(c.method.saltLength + M.SocksaddrSerializer.AddrPortLen(c.destination) + len(p))
+	defer buffer.Release()
+	buffer.WriteRandom(c.method.saltLength)
+	err := M.SocksaddrSerializer.WriteAddrPort(buffer, c.destination)
+	if err != nil {
+		return err
+	}
+	common.Must1(buffer.Write(p))
+	writeStream, err := c.method.encryptConstructor(c.method.key, buffer.To(c.method.saltLength))
+	if err != nil {
+		return err
+	}
+	writeStream.XORKeyStream(buffer.From(c.method.saltLength), buffer.From(c.method.saltLength))
+	_, err = c.ExtendedConn.Write(buffer.Bytes())
+	if err != nil {
+		return err
+	}
+	c.writeStream = writeStream
+	atomic.StoreUint32(&c.requestWritten, 1)
+	return nil
 }
 
 func (c *clientConn) readResponse() error {
@@ -195,21 +242,10 @@ func (c *clientConn) Read(p []byte) (n int, err error) {
 }
 
 func (c *clientConn) Write(p []byte) (n int, err error) {
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
 	if c.writeStream == nil {
-		buffer := buf.NewSize(c.method.saltLength + M.SocksaddrSerializer.AddrPortLen(c.destination) + len(p))
-		defer buffer.Release()
-		buffer.WriteRandom(c.method.saltLength)
-		err = M.SocksaddrSerializer.WriteAddrPort(buffer, c.destination)
-		if err != nil {
-			return
-		}
-		common.Must1(buffer.Write(p))
-		c.writeStream, err = c.method.encryptConstructor(c.method.key, buffer.To(c.method.saltLength))
-		if err != nil {
-			return
-		}
-		c.writeStream.XORKeyStream(buffer.From(c.method.saltLength), buffer.From(c.method.saltLength))
-		_, err = c.ExtendedConn.Write(buffer.Bytes())
+		err = c.writeRequest(p)
 		if err == nil {
 			n = len(p)
 		}
@@ -235,37 +271,63 @@ func (c *clientConn) ReadBuffer(buffer *buf.Buffer) error {
 }
 
 func (c *clientConn) WriteBuffer(buffer *buf.Buffer) error {
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
 	if c.writeStream == nil {
 		header := buf.With(buffer.ExtendHeader(c.method.saltLength + M.SocksaddrSerializer.AddrPortLen(c.destination)))
 		header.WriteRandom(c.method.saltLength)
 		err := M.SocksaddrSerializer.WriteAddrPort(header, c.destination)
 		if err != nil {
+			buffer.Release()
 			return err
 		}
-		c.writeStream, err = c.method.encryptConstructor(c.method.key, header.To(c.method.saltLength))
+		writeStream, err := c.method.encryptConstructor(c.method.key, header.To(c.method.saltLength))
+		if err != nil {
+			buffer.Release()
+			return err
+		}
+		writeStream.XORKeyStream(buffer.From(c.method.saltLength), buffer.From(c.method.saltLength))
+		err = c.ExtendedConn.WriteBuffer(buffer)
 		if err != nil {
 			return err
 		}
-		c.writeStream.XORKeyStream(buffer.From(c.method.saltLength), buffer.From(c.method.saltLength))
-	} else {
-		c.writeStream.XORKeyStream(buffer.Bytes(), buffer.Bytes())
+		c.writeStream = writeStream
+		atomic.StoreUint32(&c.requestWritten, 1)
+		return nil
 	}
+	c.writeStream.XORKeyStream(buffer.Bytes(), buffer.Bytes())
 	return c.ExtendedConn.WriteBuffer(buffer)
 }
 
 func (c *clientConn) FrontHeadroom() int {
-	if c.writeStream == nil {
+	if atomic.LoadUint32(&c.requestWritten) == 0 {
 		return c.method.saltLength + M.SocksaddrSerializer.AddrPortLen(c.destination)
 	}
 	return 0
 }
 
 func (c *clientConn) NeedHandshake() bool {
-	return c.writeStream == nil
+	return atomic.LoadUint32(&c.requestWritten) == 0
 }
 
 func (c *clientConn) Upstream() any {
 	return c.ExtendedConn
+}
+
+type clientConnWithCloseWrite struct {
+	*clientConn
+}
+
+func (c *clientConnWithCloseWrite) CloseWrite() error {
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	if c.writeStream == nil {
+		err := c.writeRequest(nil)
+		if err != nil {
+			return err
+		}
+	}
+	return shadowio.CloseWrite(c.ExtendedConn)
 }
 
 type clientPacketConn struct {

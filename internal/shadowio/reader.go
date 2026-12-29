@@ -3,6 +3,7 @@ package shadowio
 import (
 	"crypto/cipher"
 	"encoding/binary"
+	"errors"
 	"io"
 
 	"github.com/sagernet/sing/common/buf"
@@ -44,6 +45,9 @@ func (r *Reader) ReadFixedBuffer(pLen int) (*buf.Buffer, error) {
 	_, err := buffer.ReadFullFrom(r.reader, buffer.FreeLen())
 	if err != nil {
 		buffer.Release()
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
 	err = r.Decrypt(buffer.Index(0), buffer.Bytes())
@@ -169,6 +173,9 @@ func (r *Reader) readBuffer() (*buf.Buffer, error) {
 	_, err = buffer.ReadFullFrom(r.reader, buffer.FreeLen())
 	if err != nil {
 		buffer.Release()
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
 	_, err = r.cipher.Open(buffer.Index(0), r.nonce, buffer.Bytes(), nil)
